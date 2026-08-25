@@ -100,8 +100,11 @@
 
 # %% id="NwClcbH6Tsp8"
 # # Uncomment for colab
+# # (torchtext/torchdata are no longer required: the Multi30k loader and the
+# #  vocabulary utilities below are self-contained, so this works with the
+# #  current PyTorch/Python that Google Colab ships today.)
 # #
-# # !pip install -q torchdata==0.3.0 torchtext==0.12 spacy==3.2 altair GPUtil
+# # !pip install -q spacy==3.7 altair GPUtil
 # # !python -m spacy download de_core_news_sm
 # # !python -m spacy download en_core_web_sm
 
@@ -118,11 +121,11 @@ import time
 from torch.optim.lr_scheduler import LambdaLR
 import pandas as pd
 import altair as alt
-from torchtext.data.functional import to_map_style_dataset
 from torch.utils.data import DataLoader
-from torchtext.vocab import build_vocab_from_iterator
-import torchtext.datasets as datasets
 import spacy
+import gzip
+import urllib.request
+from collections import Counter
 import GPUtil
 import warnings
 from torch.utils.data.distributed import DistributedSampler
@@ -1388,8 +1391,124 @@ def example_simple_model():
 # %% [markdown] id="8y9dpfolTsqL" tags=[]
 # ## Data Loading
 #
-# > We will load the dataset using torchtext and spacy for
-# > tokenization.
+# > We will load the dataset using spacy for tokenization.
+# >
+# > This section previously relied on `torchtext`, which is no longer
+# > maintained and has no wheels for the PyTorch/Python versions that
+# > Google Colab ships today. To keep the notebook runnable we provide
+# > small, self-contained replacements for the three `torchtext` helpers
+# > that were used: a `Vocab` class, `build_vocab_from_iterator`, and
+# > `to_map_style_dataset`, together with a `Multi30k` loader that
+# > downloads the raw dataset directly.
+
+# %%
+# --- Minimal drop-in replacements for the torchtext utilities that this
+# --- notebook used to import. They keep the same call signatures so the
+# --- rest of the code is unchanged.
+
+
+class Vocab:
+    """A minimal stand-in for ``torchtext.vocab.Vocab``.
+
+    Supports the operations this notebook relies on: ``vocab[token]``,
+    ``vocab([tokens])``, ``len(vocab)``, ``set_default_index``,
+    ``get_stoi`` and ``get_itos``.
+    """
+
+    def __init__(self, itos):
+        self.itos = list(itos)
+        self.stoi = {tok: i for i, tok in enumerate(self.itos)}
+        self.default_index = None
+
+    def __len__(self):
+        return len(self.itos)
+
+    def __getitem__(self, token):
+        if token in self.stoi:
+            return self.stoi[token]
+        if self.default_index is not None:
+            return self.default_index
+        raise KeyError(token)
+
+    def __call__(self, tokens):
+        return [self[token] for token in tokens]
+
+    def set_default_index(self, index):
+        self.default_index = index
+
+    def get_stoi(self):
+        return self.stoi
+
+    def get_itos(self):
+        return self.itos
+
+
+def build_vocab_from_iterator(
+    iterator, min_freq=1, specials=None, special_first=True
+):
+    """Drop-in replacement for ``torchtext.vocab.build_vocab_from_iterator``."""
+    counter = Counter()
+    for tokens in iterator:
+        counter.update(tokens)
+
+    # Sort alphabetically first, then by descending frequency (stable) so
+    # the ordering is deterministic, matching torchtext's behaviour.
+    sorted_tokens = sorted(counter.items(), key=lambda kv: kv[0])
+    sorted_tokens.sort(key=lambda kv: kv[1], reverse=True)
+
+    itos = [tok for tok, freq in sorted_tokens if freq >= min_freq]
+    specials = list(specials) if specials is not None else []
+    itos = specials + itos if special_first else itos + specials
+    return Vocab(itos)
+
+
+def to_map_style_dataset(iterable):
+    """Materialise an iterable into an indexable list (so ``len`` works)."""
+    return list(iterable)
+
+
+def _read_multi30k_split(base_url, cache_dir, de_name, en_name):
+    """Download (and cache) one Multi30k split, returning (de, en) tuples."""
+    os.makedirs(cache_dir, exist_ok=True)
+
+    def _lines(name):
+        local_gz = os.path.join(cache_dir, name)
+        if not exists(local_gz):
+            urllib.request.urlretrieve(base_url + name, local_gz)
+        with gzip.open(local_gz, "rt", encoding="utf-8") as f:
+            return [line.rstrip("\n") for line in f]
+
+    de_lines = _lines(de_name)
+    en_lines = _lines(en_name)
+    return list(zip(de_lines, en_lines))
+
+
+def Multi30k(language_pair=("de", "en"), root=".data"):
+    """Load the Multi30k de<->en dataset without ``torchtext``.
+
+    Returns ``(train, val, test)`` where each split is a list of
+    ``(source, target)`` string tuples, ordered according to
+    ``language_pair`` (default German source, English target).
+    """
+    base_url = (
+        "https://raw.githubusercontent.com/multi30k/dataset/"
+        "master/data/task1/raw/"
+    )
+    cache_dir = os.path.join(root, "multi30k")
+    splits = {
+        "train": ("train.de.gz", "train.en.gz"),
+        "val": ("val.de.gz", "val.en.gz"),
+        "test": ("test_2016_flickr.de.gz", "test_2016_flickr.en.gz"),
+    }
+
+    datasets_out = []
+    for de_name, en_name in splits.values():
+        de_en = _read_multi30k_split(base_url, cache_dir, de_name, en_name)
+        if language_pair == ("en", "de"):
+            de_en = [(en, de) for de, en in de_en]
+        datasets_out.append(de_en)
+    return tuple(datasets_out)
+
 
 # %%
 # Load spacy tokenizer models, download them if they haven't been
@@ -1434,7 +1553,7 @@ def build_vocabulary(spacy_de, spacy_en):
         return tokenize(text, spacy_en)
 
     print("Building German Vocabulary ...")
-    train, val, test = datasets.Multi30k(language_pair=("de", "en"))
+    train, val, test = Multi30k(language_pair=("de", "en"))
     vocab_src = build_vocab_from_iterator(
         yield_tokens(train + val + test, tokenize_de, index=0),
         min_freq=2,
@@ -1442,7 +1561,7 @@ def build_vocabulary(spacy_de, spacy_en):
     )
 
     print("Building English Vocabulary ...")
-    train, val, test = datasets.Multi30k(language_pair=("de", "en"))
+    train, val, test = Multi30k(language_pair=("de", "en"))
     vocab_tgt = build_vocab_from_iterator(
         yield_tokens(train + val + test, tokenize_en, index=1),
         min_freq=2,
@@ -1577,7 +1696,7 @@ def create_dataloaders(
             pad_id=vocab_src.get_stoi()["<blank>"],
         )
 
-    train_iter, valid_iter, test_iter = datasets.Multi30k(
+    train_iter, valid_iter, test_iter = Multi30k(
         language_pair=("de", "en")
     )
 
