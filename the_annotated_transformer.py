@@ -126,7 +126,12 @@ import spacy
 import gzip
 import urllib.request
 from collections import Counter
-import GPUtil
+try:
+    import GPUtil
+except ImportError:
+    # GPUtil is only used to print GPU utilisation during training and is
+    # not preinstalled on Colab. Make it optional so the notebook still runs.
+    GPUtil = None
 import warnings
 from torch.utils.data.distributed import DistributedSampler
 import torch.distributed as dist
@@ -1804,7 +1809,8 @@ def train_worker(
             train_state=train_state,
         )
 
-        GPUtil.showUtilization()
+        if GPUtil is not None:
+            GPUtil.showUtilization()
         if is_main_process:
             file_path = "%s%.2d.pt" % (config["file_prefix"], epoch)
             torch.save(module.state_dict(), file_path)
